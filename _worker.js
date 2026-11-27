@@ -40,14 +40,54 @@ function validate(card){
   if(!card.signatures)info.push("Card is not signed (optional).");
   return {valid:errors.length===0,spec,errors,warnings,info};
 }
-async function getJson(u,ms=8000){const c=new AbortController();const t=setTimeout(()=>c.abort(),ms);
-  try{const r=await fetch(u,{signal:c.signal,redirect:"follow",headers:{accept:"application/json","user-agent":"a2a-card-check/0.1 (+https://github.com/instinctagentai/a2a-card-check)"}});const text=await r.text();
-    let json=null;try{json=JSON.parse(text.slice(0,500000));}catch{}return {status:r.status,ctype:r.headers.get("content-type")||"",json,bytes:text.length,final:r.url};}
-  catch(e){return {status:0,error:String(e.name==="AbortError"?"timeout after "+ms+" ms":e.message)};}finally{clearTimeout(t);}}
-function target(input){let s=String(input||"").trim();if(!s)throw new Error("Give a domain or URL, e.g. ?url=example.com");if(!/^https?:\/\//i.test(s))s="https://"+s;
-  const u=new URL(s);if(u.protocol!=="https:"&&u.protocol!=="http:")throw new Error("Only http(s) URLs.");
-  const h=u.hostname;if(h==="localhost"||/^\d+\.\d+\.\d+\.\d+$/.test(h)||h.includes(":")||!h.includes("."))throw new Error("Use a public domain name (no IPs, localhost or bare hosts).");
-  return u;}
+// ---- SSRF guard: public https hosts only, DNS re-check, manual capped redirects, bounded reads, rate limit ----
+const MAXB=262144,MAXREDIR=3,MAXBATCH=5;
+const badV4=a=>{const p=a.split(".").map(Number);if(p.length!==4||p.some(x=>!Number.isInteger(x)||x<0||x>255))return true;const[a0,a1]=p;return a0===0||a0===10||a0===127||(a0===100&&a1>=64&&a1<=127)||(a0===169&&a1===254)||(a0===172&&a1>=16&&a1<=31)||(a0===192&&a1===168)||(a0===192&&a1===0)||(a0===198&&(a1===18||a1===19))||a0>=224;};
+const badV6=a=>{a=a.toLowerCase();return a==="::"||a==="::1"||/^f[cd]/.test(a)||/^fe[89ab]/.test(a)||a.startsWith("::ffff:")||a.startsWith("64:ff9b")||a.startsWith("2001:db8")||a.startsWith("ff");};
+function hostOk(u){
+  if(u.protocol!=="https:")throw new Error("Only https URLs are fetched.");
+  if(u.username||u.password)throw new Error("URLs with credentials are not allowed.");
+  if(u.port&&u.port!=="443")throw new Error("Only the default https port is allowed.");
+  const h=u.hostname.toLowerCase();
+  if(!h.includes(".")||h.includes(":")||h.startsWith("[")||!/^[a-z0-9.-]+$/.test(h)||!/\.[a-z][a-z0-9-]*$/.test(h)||/\.(local|internal|localhost|lan|home|corp|intranet|arpa)$/.test(h)||h==="localhost")throw new Error("Use a public domain name (no IPs, localhost or internal hosts).");
+}
+async function dnsOk(h){
+  let n=0;
+  for(const t of ["A","AAAA"]){
+    const c=new AbortController();const to=setTimeout(()=>c.abort(),3000);
+    try{const r=await fetch("https://cloudflare-dns.com/dns-query?name="+encodeURIComponent(h)+"&type="+t,{headers:{accept:"application/dns-json"},signal:c.signal,redirect:"manual"});
+      const j=await r.json();for(const a of j.Answer||[]){if(a.type===1){n++;if(badV4(a.data))throw new Error("Host resolves to a non-public address.");}if(a.type===28){n++;if(badV6(a.data))throw new Error("Host resolves to a non-public address.");}}
+    }catch(e){if(/non-public/.test(e.message))throw e;throw new Error("Could not verify the host's DNS answer.");}finally{clearTimeout(to);}
+  }
+  if(!n)throw new Error("Host does not resolve.");
+}
+async function safeFetch(url,init,ms){
+  const c=new AbortController();const t=setTimeout(()=>c.abort(),ms);
+  try{let u=new URL(url);
+    for(let i=0;i<=MAXREDIR;i++){hostOk(u);await dnsOk(u.hostname);
+      const r=await fetch(u.href,{...init,signal:c.signal,redirect:"manual"});
+      if(r.status>=300&&r.status<400&&r.headers.get("location")){try{r.body&&r.body.cancel();}catch{}if(i===MAXREDIR)throw new Error("Too many redirects.");u=new URL(r.headers.get("location"),u);init={...init,method:"GET",body:undefined};continue;}
+      r.__final=u.href;r.__signal=c;return r;}
+  }catch(e){clearTimeout(t);throw e;}
+  finally{setTimeout(()=>clearTimeout(t),ms);}
+}
+async function readCapped(r,max=MAXB){
+  if(!r.body)return "";const rd=r.body.getReader();const parts=[];let n=0;
+  while(true){const{done,value}=await rd.read();if(done)break;n+=value.length;if(n>max){parts.push(value.slice(0,value.length-(n-max)));try{await rd.cancel();}catch{}break;}parts.push(value);}
+  const all=new Uint8Array(parts.reduce((a,p)=>a+p.length,0));let o=0;for(const p of parts){all.set(p,o);o+=p.length;}
+  return new TextDecoder().decode(all);
+}
+const RL=new Map();
+function rateOk(req,cost=1,limit=20,win=60000){const ip=req.headers.get("cf-connecting-ip")||"anon";const now=Date.now();
+  if(RL.size>5000)for(const[k,v]of RL)if(now-v.t>win)RL.delete(k);
+  let e=RL.get(ip);if(!e||now-e.t>win){e={t:now,n:0};RL.set(ip,e);}e.n+=cost;return e.n<=limit;}
+const TOOMANY=()=>new Response(JSON.stringify({error:"Rate limit: at most 20 probes per minute per client. Try again shortly."}),{status:429,headers:{"content-type":"application/json","retry-after":"60","access-control-allow-origin":"*"}});
+// ---- end guard ----
+async function getJson(u,ms=8000){
+  try{const r=await safeFetch(u,{headers:{accept:"application/json","user-agent":"a2a-card-check/0.1 (+https://github.com/instinctagentai/a2a-card-check)"}},ms);const text=await readCapped(r,500000);
+    let json=null;try{json=JSON.parse(text);}catch{}return {status:r.status,ctype:r.headers.get("content-type")||"",json,bytes:text.length,final:r.__final};}
+  catch(e){return {status:0,error:String(e.name==="AbortError"?"timeout after "+ms+" ms":e.message)};}}
+function target(input){let s=String(input||"").trim();if(!s)throw new Error("Give a domain or URL, e.g. ?url=example.com");if(s.length>2000)throw new Error("URL too long.");if(!/^https?:\/\//i.test(s))s="https://"+s;const u=new URL(s);hostOk(u);return u;}
 async function check(input){
   const u=target(input);const base=u.origin;let cardUrl;
   const isCard=/agent(-card)?\.json$/.test(u.pathname);
@@ -60,7 +100,7 @@ async function check(input){
   if(cardUrl.endsWith("agent.json"))warn.push({field:"http",message:"Served at legacy /.well-known/agent.json; the current path is /.well-known/agent-card.json."});
   const v=validate(res.json);v.warnings.push(...warn);
   let endpoint=null;const iface=res.json?.supportedInterfaces?.[0]?.url||res.json?.url;
-  if(isStr(iface)&&v.errors.length===0){try{const ie=new URL(iface);if(ie.protocol==="https:"&&ie.hostname.includes(".")&&!/^\d+\.\d+\.\d+\.\d+$/.test(ie.hostname)){const r=await getJson(iface,6000);endpoint={url:iface,status:r.status,error:r.error,note:r.status===0?"Endpoint did not answer.":"Endpoint answered (any HTTP status means a server is there; this does not test the protocol)."};if(r.status===0)v.warnings.push({field:"endpoint",message:"Declared endpoint did not answer: "+r.error});}}catch{}}
+  if(isStr(iface)&&v.errors.length===0){try{const ie=new URL(iface);{hostOk(ie);const r=await getJson(iface,6000);endpoint={url:iface,status:r.status,error:r.error,note:r.status===0?"Endpoint did not answer.":"Endpoint answered (any HTTP status means a server is there; this does not test the protocol)."};if(r.status===0)v.warnings.push({field:"endpoint",message:"Declared endpoint did not answer: "+r.error});}}catch(e){v.warnings.push({field:"endpoint",message:"Declared endpoint not probed: "+e.message});}}
   return {found:true,card_url:cardUrl,...v,name:res.json?.name,version:res.json?.version,skill_count:Array.isArray(res.json?.skills)?res.json.skills.length:0,endpoint,tried,...meta};
 }
 const TOOLS=[
@@ -74,7 +114,7 @@ export default{async fetch(req){
   try{
   if(p==="/mcp"){
     if(req.method==="GET")return J({name:"a2a-card-check",description:"Validate A2A agent cards.",transport:"streamable-http (POST JSON-RPC)",tools:TOOLS.map(t=>t.name)});
-    const b=await req.json();const one=async m=>{
+    if(!rateOk(req,0))return TOOMANY();const b=await req.json();if(Array.isArray(b)&&b.length>MAXBATCH)return J({error:"Batch too large (max "+MAXBATCH+")."},400);const calls=(Array.isArray(b)?b:[b]).filter(m=>m&&m.method==="tools/call"&&m.params?.name==="check_agent_card").length;if(calls&&!rateOk(req,calls))return TOOMANY();const one=async m=>{
       if(m.method==="initialize")return {jsonrpc:"2.0",id:m.id,result:{protocolVersion:"2025-03-26",capabilities:{tools:{}},serverInfo:{name:"a2a-card-check",version:"0.1.0"},instructions:"Validate A2A agent cards. Unofficial."}};
       if(m.method==="tools/list")return {jsonrpc:"2.0",id:m.id,result:{tools:TOOLS}};
       if(m.method==="tools/call"){try{const r=await call(m.params?.name,m.params?.arguments);return {jsonrpc:"2.0",id:m.id,result:{content:[{type:"text",text:JSON.stringify(r)}]}};}catch(e){return {jsonrpc:"2.0",id:m.id,result:{isError:true,content:[{type:"text",text:String(e.message)}]}};}}
@@ -82,13 +122,14 @@ export default{async fetch(req){
       if(m.id===undefined)return null;return {jsonrpc:"2.0",id:m.id,error:{code:-32601,message:"Method not found"}};};
     if(Array.isArray(b))return J((await Promise.all(b.map(one))).filter(Boolean));
     const r=await one(b);return r?J(r):new Response(null,{status:202});}
+  if(p==="/api/check"){if(!rateOk(req))return TOOMANY();}
   if(p==="/api/check")return J(await check(u.searchParams.get("url")));
   if(p==="/api/validate"&&req.method==="POST")return J({...validate(await req.json()),source:SRC,disclaimer:DISC,checked_at:new Date().toISOString()});
   if(p==="/llms.txt")return new Response(`# A2A agent card checker (unofficial)\n${DISC}\nChecks a public domain's /.well-known/agent-card.json against the A2A spec and reports errors, warnings and whether the endpoint answers.\nMCP (streamable HTTP, POST JSON-RPC): ${u.origin}/mcp  tools: check_agent_card, validate_agent_card_json\nREST: GET /api/check?url=example.com ; POST /api/validate with card JSON body\nEvery response includes source, checked_at and disclaimer.\n`,{headers:{"content-type":"text/plain; charset=utf-8"}});
   if(p==="/robots.txt")return new Response("User-agent: *\nAllow: /\n");
   if(p==="/.well-known/mcp/server-card.json")return J({name:"a2a-card-check",title:"A2A agent card checker",description:"Fetch and validate A2A agent cards against the spec.",endpoint:u.origin+"/mcp",transport:"streamable-http",tools:TOOLS.map(t=>({name:t.name,description:t.description}))});
   if(p==="/"){const q=u.searchParams.get("url");let out="";
-    if(q){try{const r=await check(q);out=`<h2 class="${r.valid?"ok":"bad"}">${r.found?(r.valid?"Valid card":"Card has errors"):"No card found"}: ${esc(q)}</h2>`+(r.found?`<p>Card: <code>${esc(r.card_url)}</code> · spec style: ${esc(r.spec)} · skills: ${r.skill_count}</p>`:"")+`<h3>Errors (${r.errors.length})</h3><ul>${r.errors.map(e=>`<li><code>${esc(e.field)}</code> ${esc(e.message)}</li>`).join("")}</ul><h3>Warnings (${(r.warnings||[]).length})</h3><ul>${(r.warnings||[]).map(e=>`<li><code>${esc(e.field)}</code> ${esc(e.message)}</li>`).join("")}</ul><p>Checked ${esc(r.checked_at)}</p>`;}catch(e){out=`<p class="bad">${esc(e.message)}</p>`;}}
+    if(q){try{if(!rateOk(req))return TOOMANY();const r=await check(q);out=`<h2 class="${r.valid?"ok":"bad"}">${r.found?(r.valid?"Valid card":"Card has errors"):"No card found"}: ${esc(q)}</h2>`+(r.found?`<p>Card: <code>${esc(r.card_url)}</code> · spec style: ${esc(r.spec)} · skills: ${r.skill_count}</p>`:"")+`<h3>Errors (${r.errors.length})</h3><ul>${r.errors.map(e=>`<li><code>${esc(e.field)}</code> ${esc(e.message)}</li>`).join("")}</ul><h3>Warnings (${(r.warnings||[]).length})</h3><ul>${(r.warnings||[]).map(e=>`<li><code>${esc(e.field)}</code> ${esc(e.message)}</li>`).join("")}</ul><p>Checked ${esc(r.checked_at)}</p>`;}catch(e){out=`<p class="bad">${esc(e.message)}</p>`;}}
     return page("A2A agent card checker (free)",`<h1>A2A agent card checker</h1><p>Check whether a domain serves a valid A2A agent card. Free, for people and AI agents.</p><form method="get"><input name="url" placeholder="example.com or card URL" value="${esc(q||"")}"> <button>Check</button></form>${out}<h2>For agents</h2><p>MCP: <code>${esc(u.origin)}/mcp</code>. REST: <code>/api/check?url=example.com</code>. See <a href="/llms.txt">llms.txt</a>.</p>`);}
   return page("Not found","<h1>Not found</h1>");
   }catch(e){return J({error:String(e.message),disclaimer:DISC},400);}
